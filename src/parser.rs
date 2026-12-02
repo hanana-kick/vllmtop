@@ -1,6 +1,6 @@
+use crate::state::ParsedUpdate;
 use regex::Regex;
 use std::sync::LazyLock;
-use crate::state::ParsedUpdate;
 
 static REGEXES: LazyLock<RegexSet> = LazyLock::new(RegexSet::new);
 
@@ -53,9 +53,11 @@ impl RegexSet {
             cpu_kv: Regex::new(r"(?i)cpu\s*kv\s*cache\s*usage\s*:\s*([\d.]+)\s*%").unwrap(),
             prefix_hit: Regex::new(r"(?i)prefix\s*cache\s*hit\s*rate\s*:\s*([\d.]+)\s*%").unwrap(),
             spec_accept_rate: Regex::new(r"(?i)acceptance\s*rate\s*:\s*([\d.]+)").unwrap(),
-            spec_accept_rate_pct: Regex::new(r"(?i)draft\s*acceptance\s*rate\s*:\s*([\d.]+)\s*%?").unwrap(),
+            spec_accept_rate_pct: Regex::new(r"(?i)draft\s*acceptance\s*rate\s*:\s*([\d.]+)\s*%?")
+                .unwrap(),
             spec_mean: Regex::new(r"(?i)mean\s*acceptance\s*(length)?\s*:\s*([\d.]+)").unwrap(),
-            spec_accepted_tokens: Regex::new(r"(?i)number\s*of\s*accepted\s*tokens\s*:\s*(\d+)").unwrap(),
+            spec_accepted_tokens: Regex::new(r"(?i)number\s*of\s*accepted\s*tokens\s*:\s*(\d+)")
+                .unwrap(),
             spec_draft_tokens: Regex::new(r"(?i)number\s*of\s*draft\s*tokens\s*:\s*(\d+)").unwrap(),
             spec_accepted_tps: Regex::new(r"(?i)accepted\s*throughput\s*:\s*([\d.]+)").unwrap(),
             spec_draft_tps: Regex::new(r"(?i)draft(?:ed)?\s*throughput\s*:\s*([\d.]+)").unwrap(),
@@ -173,7 +175,9 @@ impl VllmLogParser {
                             // but our regex doesn't capture %, so check line contains '%'
                             if v < 1.1 && v > 0.0 {
                                 v * 100.0
-                            } else { v }
+                            } else {
+                                v
+                            }
                         } else {
                             v
                         };
@@ -215,11 +219,16 @@ impl VllmLogParser {
 
         // PLE - detect presence of ms/op or rows or MiB
         // Only parse PLE if line contains relevant keywords to avoid false positives
-        let is_ple = line.to_lowercase().contains("ple") || line.to_lowercase().contains("mmap") || line.to_lowercase().contains("gather") || (line.contains("ms/op") && line.contains("rows"));
+        let is_ple = line.to_lowercase().contains("ple")
+            || line.to_lowercase().contains("mmap")
+            || line.to_lowercase().contains("gather")
+            || (line.contains("ms/op") && line.contains("rows"));
 
         if is_ple {
             // ms/op: first occurrence is overall, second if gather present is gather
-            let ms_vals: Vec<f32> = rs.ple_ms_op.captures_iter(line)
+            let ms_vals: Vec<f32> = rs
+                .ple_ms_op
+                .captures_iter(line)
                 .filter_map(|c| c.get(1).and_then(|m| m.as_str().parse::<f32>().ok()))
                 .collect();
             if !ms_vals.is_empty() {
@@ -255,7 +264,11 @@ impl VllmLogParser {
             }
         }
 
-        if matched { Some(upd) } else { None }
+        if matched {
+            Some(upd)
+        } else {
+            None
+        }
     }
 }
 
@@ -280,6 +293,28 @@ mod tests {
         let upd = VllmLogParser::parse_line(line).unwrap();
         assert_eq!(upd.prompt_throughput, Some(10.0));
         assert_eq!(upd.generation_throughput, Some(20.0));
+    }
+
+    #[test]
+    fn test_sparkrun_engine_line() {
+        let line = "(APIServer pid=70) INFO 12-02 08:58:53 [loggers.py:315] Engine 000: Avg prompt throughput: 40.2 tokens/s, Avg generation throughput: 38.9 tokens/s, Running: 1 reqs, Waiting: 0 reqs, GPU KV cache usage: 18.9%, Prefix cache hit rate: 77.3%";
+        let upd = VllmLogParser::parse_line(line).unwrap();
+        assert_eq!(upd.prompt_throughput, Some(40.2));
+        assert_eq!(upd.generation_throughput, Some(38.9));
+        assert_eq!(upd.running, Some(1));
+        assert_eq!(upd.waiting, Some(0));
+        assert_eq!(upd.gpu_kv_cache, Some(18.9));
+        assert_eq!(upd.prefix_hit_rate, Some(77.3));
+    }
+
+    #[test]
+    fn test_sparkrun_specdecoding_line() {
+        let line = "(APIServer pid=70) INFO 12-02 08:58:43 [metrics.py:136] SpecDecoding metrics: Mean acceptance length: 2.89, Mean verification depth: 4.00/4, Accepted throughput: 25.10 tokens/s, Drafted throughput: 53.19 tokens/s, Accepted: 251 tokens, Drafted: 532 tokens, Per-position acceptance rate: 0.737, 0.474, 0.383, 0.293, Per-position verification coverage: 1.000, 1.000, 1.000, 1.000, Avg Draft acceptance rate: 47.2%";
+        let upd = VllmLogParser::parse_line(line).unwrap();
+        assert_eq!(upd.spec_mean_accepted, Some(2.89));
+        assert_eq!(upd.spec_accepted_tps, Some(25.10));
+        assert_eq!(upd.spec_draft_tps, Some(53.19));
+        assert_eq!(upd.spec_acceptance, Some(47.2));
     }
 
     #[test]

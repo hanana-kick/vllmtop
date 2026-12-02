@@ -151,6 +151,40 @@ vllmtop --socket /other/docker.sock qwen38 --tail 200
 | `CONTAINER` | 바로 연결할 컨테이너 이름/ID | 없음 (선택 화면) |
 | `--socket PATH` | Docker 소켓 경로 | `/var/run/docker.sock` |
 | `--tail N` | 시작 시 읽어올 과거 로그 줄 수 | `100` |
+| `--sparkrun-hosts HOSTS` | sparkrun 호스트 목록 (쉼표 구분) | 없음 |
+| `--sparkrun-cluster NAME` | 저장된 sparkrun 클러스터 이름 | 없음 |
+| `--sparkrun-all-sources` | sparkrun head 외 worker/rank 로그도 포함 | `false` |
+| `--sparkrun-command CMD` | sparkrun 실행 명령 (예: `uvx sparkrun`) | 자동 탐지 |
+
+#### sparkrun 로그
+
+sparkrun이 관리하는 워크로드는 컨테이너 stdout 대신 컨테이너 내부의
+`/tmp/sparkrun_serve.log`에 출력을 남깁니다. vllmtop은 이런 컨테이너를
+자동으로 인식해 `sparkrun logs --follow` 스트림으로 연결하고, 도착하는 줄을
+즉시 파싱해 대시보드에 반영합니다.
+
+```bash
+# sparkrun 워크로드 목록까지 조회
+vllmtop --sparkrun-hosts 192.168.1.10,192.168.1.11
+
+# 저장된 클러스터 사용
+vllmtop --sparkrun-cluster mylab
+
+# worker/rank 로그까지 포함
+vllmtop --sparkrun-cluster mylab --sparkrun-all-sources
+
+# workload ID로 바로 연결
+vllmtop sparkrun_0123456789abcdef_0123456789ab --sparkrun-hosts 192.168.1.10
+```
+
+`sparkrun` 실행 파일이 PATH에 없으면 `uvx sparkrun`을 사용합니다. 다른 실행
+경로가 필요하면 `--sparkrun-command`로 지정합니다.
+
+`sparkrun logs`는 워크로드 ID로 실행해야 합니다. 레시피 이름이나 짧은 해시만
+알고 있다면 `sparkrun status --json`의 `workload_id`를 사용하세요. 로그를 읽으려면
+해당 워크로드를 실행한 Sparkrun 호스트에서 vllmtop을 실행해야 합니다. 원격 호스트
+메타데이터가 로컬 캐시에 없으면 `sparkrun logs`가 직접 연결할 수 없으므로 그 호스트에서
+vllmtop을 실행하세요.
 
 #### 대시보드
 

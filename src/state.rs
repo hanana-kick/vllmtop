@@ -1,5 +1,5 @@
-use std::collections::VecDeque;
 use chrono::{DateTime, Utc};
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Default)]
 pub struct MetricsSnapshot {
@@ -50,8 +50,16 @@ impl Default for History {
 
 impl History {
     pub fn push(&mut self, m: &MetricsSnapshot) {
-        Self::push_val(&mut self.gen_tps, m.generation_throughput as f64, self.max_len);
-        Self::push_val(&mut self.prompt_tps, m.prompt_throughput as f64, self.max_len);
+        Self::push_val(
+            &mut self.gen_tps,
+            m.generation_throughput as f64,
+            self.max_len,
+        );
+        Self::push_val(
+            &mut self.prompt_tps,
+            m.prompt_throughput as f64,
+            self.max_len,
+        );
         Self::push_val(&mut self.kv_cache, m.gpu_kv_cache as f64, self.max_len);
         if let Some(v) = m.prefix_hit_rate {
             Self::push_val(&mut self.prefix_hit, v as f64, self.max_len);
@@ -144,21 +152,51 @@ impl MetricState {
         }
         let mut m = self.current.clone();
         m.timestamp = Utc::now();
-        if let Some(v) = upd.running { m.running = v; }
-        if let Some(v) = upd.waiting { m.waiting = v; }
-        if let Some(v) = upd.gpu_kv_cache { m.gpu_kv_cache = v; }
-        if let Some(v) = upd.cpu_kv_cache { m.cpu_kv_cache = Some(v); }
-        if let Some(v) = upd.prefix_hit_rate { m.prefix_hit_rate = Some(v); }
-        if let Some(v) = upd.prompt_throughput { m.prompt_throughput = v; }
-        if let Some(v) = upd.generation_throughput { m.generation_throughput = v; }
-        if let Some(v) = upd.spec_acceptance { m.spec_acceptance = Some(v); }
-        if let Some(v) = upd.spec_mean_accepted { m.spec_mean_accepted = Some(v); }
-        if let Some(v) = upd.spec_accepted_tps { m.spec_accepted_tps = Some(v); }
-        if let Some(v) = upd.spec_draft_tps { m.spec_draft_tps = Some(v); }
-        if let Some(v) = upd.ple_ms_per_op { m.ple_ms_per_op = Some(v); }
-        if let Some(v) = upd.ple_gather_ms { m.ple_gather_ms = Some(v); }
-        if let Some(v) = upd.ple_rows { m.ple_rows = Some(v); }
-        if let Some(v) = upd.ple_mib { m.ple_mib = Some(v); }
+        if let Some(v) = upd.running {
+            m.running = v;
+        }
+        if let Some(v) = upd.waiting {
+            m.waiting = v;
+        }
+        if let Some(v) = upd.gpu_kv_cache {
+            m.gpu_kv_cache = v;
+        }
+        if let Some(v) = upd.cpu_kv_cache {
+            m.cpu_kv_cache = Some(v);
+        }
+        if let Some(v) = upd.prefix_hit_rate {
+            m.prefix_hit_rate = Some(v);
+        }
+        if let Some(v) = upd.prompt_throughput {
+            m.prompt_throughput = v;
+        }
+        if let Some(v) = upd.generation_throughput {
+            m.generation_throughput = v;
+        }
+        if let Some(v) = upd.spec_acceptance {
+            m.spec_acceptance = Some(v);
+        }
+        if let Some(v) = upd.spec_mean_accepted {
+            m.spec_mean_accepted = Some(v);
+        }
+        if let Some(v) = upd.spec_accepted_tps {
+            m.spec_accepted_tps = Some(v);
+        }
+        if let Some(v) = upd.spec_draft_tps {
+            m.spec_draft_tps = Some(v);
+        }
+        if let Some(v) = upd.ple_ms_per_op {
+            m.ple_ms_per_op = Some(v);
+        }
+        if let Some(v) = upd.ple_gather_ms {
+            m.ple_gather_ms = Some(v);
+        }
+        if let Some(v) = upd.ple_rows {
+            m.ple_rows = Some(v);
+        }
+        if let Some(v) = upd.ple_mib {
+            m.ple_mib = Some(v);
+        }
         self.current = m.clone();
         self.history.push(&m);
     }
@@ -176,7 +214,9 @@ impl MetricState {
 
     pub fn last_log_str(&self) -> String {
         if let Some(t) = self.last_log_at {
-            t.with_timezone(&chrono::Local).format("%H:%M:%S").to_string()
+            t.with_timezone(&chrono::Local)
+                .format("%H:%M:%S")
+                .to_string()
         } else {
             "--:--:--".to_string()
         }

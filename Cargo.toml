@@ -1,6 +1,6 @@
 [package]
 name = "vllmtop"
-version = "0.1.4"
+version = "0.2.0"
 edition = "2021"
 description = "btop-style TUI for vLLM via Docker logs"
 license = "MIT"
@@ -24,6 +24,7 @@ hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 http-body-util = "0.1"
 bytes = "1"
 anyhow = "1"
+libc = "0.2"
 [profile.release]
 lto = true
 strip = true

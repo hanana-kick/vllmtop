@@ -1,4 +1,6 @@
-use crate::docker::{ContainerInfo, DockerClient};
+use crate::docker::{ContainerInfo, DockerClient, LogBackend};
+use crate::log::LogEvent;
+use crate::sparkrun::{self, SparkrunConfig};
 use crate::state::MetricState;
 use anyhow::Result;
 use crossterm::event::{KeyCode, KeyEventKind};
@@ -30,10 +32,11 @@ pub struct App {
     pub should_quit: bool,
     pub show_help: bool,
     pub log_scroll: usize,
-    pub log_tx: Option<mpsc::Sender<String>>,
+    pub log_tx: Option<mpsc::Sender<LogEvent>>,
     pub log_task_handle: Option<tokio::task::JoinHandle<()>>,
-    pub pending_rx: Option<mpsc::Receiver<String>>,
+    pub pending_rx: Option<mpsc::Receiver<LogEvent>>,
     pub docker: DockerClient,
+    pub sparkrun: SparkrunConfig,
     pub status_msg: Option<String>,
     pub needs_refresh: bool,
     pub needs_fetch_start: bool,
@@ -41,6 +44,10 @@ pub struct App {
 impl App {
     pub fn new(socket_path: String, tail: usize) -> Self {
         let docker = DockerClient::new(socket_path.clone());
+        let sparkrun = SparkrunConfig {
+            tail,
+            ..SparkrunConfig::default()
+        };
         Self {
             mode: Mode::Select,
             socket_path,
@@ -57,6 +64,7 @@ impl App {
             log_task_handle: None,
             pending_rx: None,
             docker,
+            sparkrun,
             status_msg: None,
             needs_refresh: false,
             needs_fetch_start: false,
@@ -64,19 +72,54 @@ impl App {
     }
 
     pub async fn refresh_containers(&mut self) -> Result<()> {
-        match self.docker.list_containers().await {
-            Ok(list) => {
-                self.containers = list;
-                if self.selected_idx >= self.containers.len() && !self.containers.is_empty() {
-                    self.selected_idx = 0;
-                }
-                self.table_state.select(Some(self.selected_idx));
-                self.status_msg = None;
-            }
+        let mut errors: Vec<String> = Vec::new();
+        let mut containers = match self.docker.list_containers().await {
+            Ok(list) => list,
             Err(e) => {
-                self.status_msg = Some(format!("docker error: {e}"));
+                errors.push(format!("docker error: {e}"));
+                Vec::new()
+            }
+        };
+
+        // Sparkrun containers keep their workload output in an in-container
+        // file, so their Docker stdout is empty. Route them through
+        // `sparkrun logs` instead of the Docker log endpoint.
+        for container in &mut containers {
+            if let Some(target) = sparkrun::cluster_id_from_container(&container.name) {
+                container.backend = LogBackend::Sparkrun;
+                container.sparkrun_target = Some(target);
             }
         }
+
+        if self.sparkrun.discovery_enabled() && !self.sparkrun.command.is_empty() {
+            match sparkrun::list_workloads(&self.sparkrun).await {
+                Ok(workloads) => {
+                    for workload in workloads {
+                        let target = workload.sparkrun_target.clone().unwrap_or_default();
+                        let known = containers.iter().any(|c| {
+                            c.backend == LogBackend::Sparkrun
+                                && c.sparkrun_target.as_deref() == Some(target.as_str())
+                        });
+                        if !known {
+                            containers.push(workload);
+                        }
+                    }
+                }
+                Err(e) => errors.push(format!("sparkrun error: {e}")),
+            }
+        }
+
+        containers.sort_by(|a, b| a.backend.cmp(&b.backend).then_with(|| a.name.cmp(&b.name)));
+        self.containers = containers;
+        if self.selected_idx >= self.containers.len() && !self.containers.is_empty() {
+            self.selected_idx = 0;
+        }
+        self.table_state.select(Some(self.selected_idx));
+        self.status_msg = if errors.is_empty() {
+            None
+        } else {
+            Some(errors.join("; "))
+        };
         Ok(())
     }
 
@@ -86,15 +129,23 @@ impl App {
         }
         self.current_container = Some(info.clone());
         self.state = MetricState::new();
-        self.state.set_start_time(chrono::Utc::now());
+        if info.backend == LogBackend::Docker {
+            self.state.set_start_time(chrono::Utc::now());
+        }
         self.mode = Mode::Dashboard;
         self.status_msg = None;
         self.needs_fetch_start = true;
-        self.start_log_stream(info.id);
+        match info.backend {
+            LogBackend::Docker => self.start_log_stream(info.id),
+            LogBackend::Sparkrun => self.start_sparkrun_log_stream(info),
+        }
     }
 
     pub async fn fetch_start_time(&mut self) {
         if let Some(c) = self.current_container.clone() {
+            if c.backend != LogBackend::Docker {
+                return;
+            }
             if let Ok((started, _tty, _img)) = self.docker.inspect_container(&c.id).await {
                 if let Some(st) = started {
                     self.state.set_start_time(st);
@@ -104,7 +155,7 @@ impl App {
     }
 
     fn start_log_stream(&mut self, id: String) {
-        let (tx, rx) = mpsc::channel::<String>(1000);
+        let (tx, rx) = mpsc::channel::<LogEvent>(1000);
         self.log_tx = Some(tx.clone());
         let socket = self.socket_path.clone();
         let tail = self.tail;
@@ -116,29 +167,61 @@ impl App {
         self.pending_rx = Some(rx);
     }
 
+    fn start_sparkrun_log_stream(&mut self, info: ContainerInfo) {
+        let Some(target) = info.sparkrun_target.clone() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel::<LogEvent>(1000);
+        self.log_tx = Some(tx.clone());
+        let config = self.sparkrun.clone();
+        let handle = tokio::spawn(async move {
+            let _ = sparkrun::logs_follow(&target, &config, tx).await;
+        });
+        self.log_task_handle = Some(handle);
+        self.pending_rx = Some(rx);
+    }
+
     pub fn poll_logs(&mut self) {
+        let mut events = Vec::new();
         if let Some(rx) = &mut self.pending_rx {
-            while let Ok(line) = rx.try_recv() {
-                // Extract docker timestamp if present (e.g. 2026-09-02T21:50:36.123456789Z)
-                if let Some(first) = line.split_whitespace().next() {
-                    if first.contains('T') && first.ends_with('Z') {
-                        if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(first) {
-                            self.state.set_last_log_time(dt.with_timezone(&chrono::Utc));
-                        }
-                    }
-                }
-                self.state.push_log(line.clone());
-                if let Some(upd) = crate::parser::VllmLogParser::parse_line(&line) {
-                    self.state.apply_update(upd);
+            while let Ok(event) = rx.try_recv() {
+                events.push(event);
+            }
+        }
+        for event in events {
+            match event {
+                LogEvent::Line(line) => self.process_log_line(line),
+                LogEvent::Error(message) => {
+                    self.status_msg = Some(format!("[sparkrun] {message}"));
+                    self.state.push_log(format!("[sparkrun] {message}"));
                 }
             }
+        }
+    }
+
+    fn process_log_line(&mut self, line: String) {
+        // Extract docker timestamp if present (e.g. 2026-09-02T21:50:36.123456789Z)
+        if let Some(first) = line.split_whitespace().next() {
+            if first.contains('T') && first.ends_with('Z') {
+                if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(first) {
+                    self.state.set_last_log_time(dt.with_timezone(&chrono::Utc));
+                }
+            }
+        }
+        self.state.push_log(line.clone());
+        if let Some(upd) = crate::parser::VllmLogParser::parse_line(&line) {
+            self.state.apply_update(upd);
         }
     }
     pub fn on_key(&mut self, key: crossterm::event::KeyEvent) {
         if key.kind != KeyEventKind::Press {
             return;
         }
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) {
+        if key.code == KeyCode::Char('c')
+            && key
+                .modifiers
+                .contains(crossterm::event::KeyModifiers::CONTROL)
+        {
             self.should_quit = true;
             return;
         }
@@ -242,7 +325,11 @@ impl App {
         let area = f.area();
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(3), Constraint::Min(5), Constraint::Length(3)])
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(5),
+                Constraint::Length(3),
+            ])
             .split(area);
 
         let title = Paragraph::new(Line::from(vec![
@@ -256,29 +343,44 @@ impl App {
 
         if self.containers.is_empty() {
             let msg = if let Some(m) = &self.status_msg {
-                format!("No containers found.\n{m}\n\nCheck socket: {}\nPress r to refresh, q to quit", self.socket_path)
+                format!(
+                    "No containers found.\n{m}\n\nCheck socket: {}\nPress r to refresh, q to quit",
+                    self.socket_path
+                )
             } else {
-                format!("No running containers.\nSocket: {}\nPress r to refresh, q to quit", self.socket_path)
+                format!(
+                    "No running containers.\nSocket: {}\nPress r to refresh, q to quit",
+                    self.socket_path
+                )
             };
             let p = Paragraph::new(msg)
                 .block(block_default(" Containers "))
                 .wrap(Wrap { trim: false });
             f.render_widget(p, chunks[1]);
         } else {
-            let header = Row::new(vec!["NAME", "IMAGE", "STATUS", "ID"])
+            let header = Row::new(vec!["BACKEND", "NAME", "IMAGE", "STATUS", "ID"])
                 .style(Style::default().add_modifier(Modifier::BOLD))
                 .height(1);
-            let rows: Vec<Row> = self.containers.iter().map(|c| {
-                let short_id = if c.id.len() > 12 { &c.id[..12] } else { &c.id };
-                Row::new(vec![
-                    c.name.clone(),
-                    truncate(&c.image, 40),
-                    truncate(&c.status, 30),
-                    short_id.to_string(),
-                ])
-                .height(1)
-            }).collect();
+            let rows: Vec<Row> = self
+                .containers
+                .iter()
+                .map(|c| {
+                    let short_id = if c.id.len() > 12 { &c.id[..12] } else { &c.id };
+                    Row::new(vec![
+                        match c.backend {
+                            LogBackend::Docker => "docker".to_string(),
+                            LogBackend::Sparkrun => "sparkrun".to_string(),
+                        },
+                        truncate(&c.name, 22),
+                        truncate(&c.image, 40),
+                        truncate(&c.status, 30),
+                        short_id.to_string(),
+                    ])
+                    .height(1)
+                })
+                .collect();
             let widths = [
+                Constraint::Length(10),
                 Constraint::Length(22),
                 Constraint::Min(20),
                 Constraint::Length(28),
@@ -317,15 +419,35 @@ impl App {
             ])
             .split(area);
 
-        let container_name = self.current_container.as_ref().map(|c| c.name.clone()).unwrap_or("-".to_string());
-        let paused_str = if self.state.paused { " ⏸ PAUSED " } else { "" };
+        let container_name = self
+            .current_container
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or("-".to_string());
+        let backend_label = self
+            .current_container
+            .as_ref()
+            .map(|c| match c.backend {
+                LogBackend::Docker => "docker".to_string(),
+                LogBackend::Sparkrun => "sparkrun".to_string(),
+            })
+            .unwrap_or_default();
+        let paused_str = if self.state.paused {
+            " ⏸ PAUSED "
+        } else {
+            ""
+        };
         let header_line = Line::from(vec![
-            Span::styled(format!(" RUNNING {:>3} ", self.state.current.running), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!(" RUNNING {:>3} ", self.state.current.running),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
             Span::raw(format!(" WAITING {:>3} ", self.state.current.waiting)),
             Span::raw(format!(" uptime {} ", self.state.uptime_str())),
             Span::raw(format!(" last log {} ", self.state.last_log_str())),
             Span::styled(paused_str, Style::default().add_modifier(Modifier::BOLD)),
             Span::raw(format!(" container: {} ", truncate(&container_name, 18))),
+            Span::raw(format!(" source: {} ", backend_label)),
         ]);
         let header_title = format!(" vllmtop ─ {} ", container_name);
         let header = Paragraph::new(header_line).block(block_default(&header_title));
@@ -361,11 +483,16 @@ impl App {
         self.draw_ple(f, rows[3]);
 
         let help = Paragraph::new(Line::from(vec![
-            Span::styled("c", Style::default().add_modifier(Modifier::BOLD)), Span::raw(" container  "),
-            Span::styled("l", Style::default().add_modifier(Modifier::BOLD)), Span::raw(" logs  "),
-            Span::styled("p", Style::default().add_modifier(Modifier::BOLD)), Span::raw(" pause  "),
-            Span::styled("r", Style::default().add_modifier(Modifier::BOLD)), Span::raw(" reset history  "),
-            Span::styled("q", Style::default().add_modifier(Modifier::BOLD)), Span::raw(" quit"),
+            Span::styled("c", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" container  "),
+            Span::styled("l", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" logs  "),
+            Span::styled("p", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" pause  "),
+            Span::styled("r", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" reset history  "),
+            Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" quit"),
         ]));
         f.render_widget(help, main_chunks[2]);
     }
@@ -374,20 +501,38 @@ impl App {
         let block = block_default(" Throughput ");
         let inner = block.inner(area);
         f.render_widget(block, area);
-        if inner.height < 2 || inner.width < 10 { return; }
+        if inner.height < 2 || inner.width < 10 {
+            return;
+        }
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::raw("Generation "),
-                Span::styled(format!("{:>6.2} tok/s", self.state.current.generation_throughput), Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{:>6.2} tok/s", self.state.current.generation_throughput),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
             ])),
-            Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 },
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
         );
         f.render_widget(
             Paragraph::new(Line::from(vec![
                 Span::raw("Prompt     "),
-                Span::styled(format!("{:>6.2} tok/s", self.state.current.prompt_throughput), Style::default().add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("{:>6.2} tok/s", self.state.current.prompt_throughput),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
             ])),
-            Rect { x: inner.x, y: inner.y + 1, width: inner.width, height: 1 },
+            Rect {
+                x: inner.x,
+                y: inner.y + 1,
+                width: inner.width,
+                height: 1,
+            },
         );
     }
 
@@ -396,33 +541,82 @@ impl App {
         let block = block_default(" KV Cache ");
         let inner = block.inner(area);
         f.render_widget(block, area);
-        if inner.height < 1 || inner.width < 10 { return; }
-        f.render_widget(Paragraph::new(format!("{:.1}%", pct)), Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 });
+        if inner.height < 1 || inner.width < 10 {
+            return;
+        }
+        f.render_widget(
+            Paragraph::new(format!("{:.1}%", pct)),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
         if inner.height >= 2 {
             let bar_width = inner.width as usize;
             let filled = ((pct / 100.0) * bar_width as f32).round() as usize;
-            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_width.saturating_sub(filled)));
-            f.render_widget(Paragraph::new(bar), Rect { x: inner.x, y: inner.y + 1, width: inner.width, height: 1 });
+            let bar = format!(
+                "{}{}",
+                "█".repeat(filled),
+                "░".repeat(bar_width.saturating_sub(filled))
+            );
+            f.render_widget(
+                Paragraph::new(bar),
+                Rect {
+                    x: inner.x,
+                    y: inner.y + 1,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
         }
     }
 
     fn draw_prefix(&self, f: &mut Frame, area: Rect) {
-        let hit = self.state.current.prefix_hit_rate.unwrap_or(0.0).clamp(0.0, 100.0);
+        let hit = self
+            .state
+            .current
+            .prefix_hit_rate
+            .unwrap_or(0.0)
+            .clamp(0.0, 100.0);
         let block = block_default(" Prefix Cache ");
         let inner = block.inner(area);
         f.render_widget(block, area);
-        if inner.height < 1 || inner.width < 10 { return; }
+        if inner.height < 1 || inner.width < 10 {
+            return;
+        }
         let label = if self.state.current.prefix_hit_rate.is_some() {
             format!("Hit rate {:.1}%", hit)
         } else {
             "Hit rate --".to_string()
         };
-        f.render_widget(Paragraph::new(label), Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 });
+        f.render_widget(
+            Paragraph::new(label),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
         if inner.height >= 2 {
             let bar_width = inner.width as usize;
             let filled = ((hit / 100.0) * bar_width as f32).round() as usize;
-            let bar = format!("{}{}", "█".repeat(filled), "░".repeat(bar_width.saturating_sub(filled)));
-            f.render_widget(Paragraph::new(bar), Rect { x: inner.x, y: inner.y + 1, width: inner.width, height: 1 });
+            let bar = format!(
+                "{}{}",
+                "█".repeat(filled),
+                "░".repeat(bar_width.saturating_sub(filled))
+            );
+            f.render_widget(
+                Paragraph::new(bar),
+                Rect {
+                    x: inner.x,
+                    y: inner.y + 1,
+                    width: inner.width,
+                    height: 1,
+                },
+            );
         }
     }
 
@@ -430,41 +624,102 @@ impl App {
         let block = block_default(" Requests ");
         let inner = block.inner(area);
         f.render_widget(block, area);
-        if inner.height < 2 { return; }
-        f.render_widget(Paragraph::new(format!("Running {:>4}", self.state.current.running)), Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 });
-        f.render_widget(Paragraph::new(format!("Waiting {:>4}", self.state.current.waiting)), Rect { x: inner.x, y: inner.y + 1, width: inner.width, height: 1 });
+        if inner.height < 2 {
+            return;
+        }
+        f.render_widget(
+            Paragraph::new(format!("Running {:>4}", self.state.current.running)),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
+        f.render_widget(
+            Paragraph::new(format!("Waiting {:>4}", self.state.current.waiting)),
+            Rect {
+                x: inner.x,
+                y: inner.y + 1,
+                width: inner.width,
+                height: 1,
+            },
+        );
     }
 
     fn draw_spec(&self, f: &mut Frame, area: Rect) {
         let block = block_default(" Speculative Decoding ");
         let inner = block.inner(area);
         f.render_widget(block, area);
-        if inner.height < 1 || inner.width < 20 { return; }
+        if inner.height < 1 || inner.width < 20 {
+            return;
+        }
         let cur = &self.state.current;
-        let acceptance = cur.spec_acceptance.map(|v| format!("{:.1}%", v)).unwrap_or("--".to_string());
-        let mean = cur.spec_mean_accepted.map(|v| format!("{:.2}", v)).unwrap_or("--".to_string());
-        let accepted = cur.spec_accepted_tps.map(|v| format!("{:.2}", v)).unwrap_or("--".to_string());
-        let draft = cur.spec_draft_tps.map(|v| format!("{:.2} tok/s", v)).unwrap_or("--".to_string());
+        let acceptance = cur
+            .spec_acceptance
+            .map(|v| format!("{:.1}%", v))
+            .unwrap_or("--".to_string());
+        let mean = cur
+            .spec_mean_accepted
+            .map(|v| format!("{:.2}", v))
+            .unwrap_or("--".to_string());
+        let accepted = cur
+            .spec_accepted_tps
+            .map(|v| format!("{:.2}", v))
+            .unwrap_or("--".to_string());
+        let draft = cur
+            .spec_draft_tps
+            .map(|v| format!("{:.2} tok/s", v))
+            .unwrap_or("--".to_string());
         let line1 = Line::from(vec![
-            Span::raw("Acceptance "), Span::styled(acceptance, Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" │ Mean "), Span::styled(mean, Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" │ Accepted "), Span::styled(accepted, Style::default().add_modifier(Modifier::BOLD)),
-            Span::raw(" │ Draft "), Span::styled(draft, Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw("Acceptance "),
+            Span::styled(acceptance, Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" │ Mean "),
+            Span::styled(mean, Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" │ Accepted "),
+            Span::styled(accepted, Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" │ Draft "),
+            Span::styled(draft, Style::default().add_modifier(Modifier::BOLD)),
         ]);
-        f.render_widget(Paragraph::new(line1).wrap(Wrap { trim: false }), Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 });
+        f.render_widget(
+            Paragraph::new(line1).wrap(Wrap { trim: false }),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
     }
 
     fn draw_ple(&self, f: &mut Frame, area: Rect) {
         let block = block_default(" PLE mmap ");
         let inner = block.inner(area);
         f.render_widget(block, area);
-        if inner.height < 1 || inner.width < 20 { return; }
+        if inner.height < 1 || inner.width < 20 {
+            return;
+        }
         let cur = &self.state.current;
-        let ms = cur.ple_ms_per_op.map(|v| format!("{:.2} ms/op", v)).unwrap_or("--".to_string());
-        let gather = cur.ple_gather_ms.map(|v| format!("gather {:.2} ms/op", v)).unwrap_or("".to_string());
-        let rows = cur.ple_rows.map(|v| format!("{} rows", v)).unwrap_or("--".to_string());
-        let mib = cur.ple_mib.map(|v| format!("{:.1} MiB", v)).unwrap_or("--".to_string());
-        let mut parts: Vec<Span> = vec![Span::styled(ms, Style::default().add_modifier(Modifier::BOLD))];
+        let ms = cur
+            .ple_ms_per_op
+            .map(|v| format!("{:.2} ms/op", v))
+            .unwrap_or("--".to_string());
+        let gather = cur
+            .ple_gather_ms
+            .map(|v| format!("gather {:.2} ms/op", v))
+            .unwrap_or("".to_string());
+        let rows = cur
+            .ple_rows
+            .map(|v| format!("{} rows", v))
+            .unwrap_or("--".to_string());
+        let mib = cur
+            .ple_mib
+            .map(|v| format!("{:.1} MiB", v))
+            .unwrap_or("--".to_string());
+        let mut parts: Vec<Span> = vec![Span::styled(
+            ms,
+            Style::default().add_modifier(Modifier::BOLD),
+        )];
         if !gather.is_empty() {
             parts.push(Span::raw("   "));
             parts.push(Span::styled(gather, Style::default()));
@@ -474,20 +729,53 @@ impl App {
         parts.push(Span::raw("   "));
         parts.push(Span::styled(mib, Style::default()));
         let line1 = Line::from(parts);
-        f.render_widget(Paragraph::new(line1).wrap(Wrap { trim: false }), Rect { x: inner.x, y: inner.y, width: inner.width, height: 1 });
+        f.render_widget(
+            Paragraph::new(line1).wrap(Wrap { trim: false }),
+            Rect {
+                x: inner.x,
+                y: inner.y,
+                width: inner.width,
+                height: 1,
+            },
+        );
     }
 
     fn draw_logs(&self, f: &mut Frame) {
         let area = f.area();
         let chunks = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(3), Constraint::Min(5), Constraint::Length(1)])
+            .constraints([
+                Constraint::Length(3),
+                Constraint::Min(5),
+                Constraint::Length(1),
+            ])
             .split(area);
-        let name = self.current_container.as_ref().map(|c| c.name.clone()).unwrap_or("-".to_string());
+        let name = self
+            .current_container
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or("-".to_string());
+        let target = self
+            .current_container
+            .as_ref()
+            .and_then(|c| c.sparkrun_target.clone());
         let header = Paragraph::new(Line::from(vec![
-            Span::styled(format!("Logs ─ {}", truncate(&name, 30)), Style::default().add_modifier(Modifier::BOLD)),
+            Span::styled(
+                format!("Logs ─ {}", truncate(&name, 30)),
+                Style::default().add_modifier(Modifier::BOLD),
+            ),
             Span::raw(format!("  ({} lines) ", self.state.log_lines.len())),
+            Span::raw(if let Some(target) = target {
+                format!("  target: {} ", target)
+            } else {
+                String::new()
+            }),
             Span::raw(if self.state.paused { "⏸ paused" } else { "" }),
+            Span::raw(if let Some(message) = &self.status_msg {
+                format!("  {message} ")
+            } else {
+                String::new()
+            }),
         ]))
         .block(block_default(" vllmtop logs "));
         f.render_widget(header, chunks[0]);
@@ -498,24 +786,36 @@ impl App {
         let scroll = self.log_scroll.min(max_scroll);
         let start = total.saturating_sub(visible_h).saturating_sub(scroll);
         let end = (start + visible_h).min(total);
-        let lines: Vec<Line> = self.state.log_lines.iter().skip(start).take(end - start).map(|l| {
-            let style = if l.contains("ERROR") || l.contains("error") {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else if l.contains("WARN") {
-                Style::default().add_modifier(Modifier::BOLD)
-            } else {
-                Style::default()
-            };
-            let truncated = truncate(l, chunks[1].width as usize);
-            Line::styled(truncated, style)
-        }).collect();
-        let para = Paragraph::new(lines).block(block_default("")).wrap(Wrap { trim: false });
+        let lines: Vec<Line> = self
+            .state
+            .log_lines
+            .iter()
+            .skip(start)
+            .take(end - start)
+            .map(|l| {
+                let style = if l.contains("ERROR") || l.contains("error") {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else if l.contains("WARN") {
+                    Style::default().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                };
+                let truncated = truncate(l, chunks[1].width as usize);
+                Line::styled(truncated, style)
+            })
+            .collect();
+        let para = Paragraph::new(lines)
+            .block(block_default(""))
+            .wrap(Wrap { trim: false });
         f.render_widget(para, chunks[1]);
 
         let footer = Paragraph::new(Line::from(vec![
-            Span::styled("↑/↓", Style::default().add_modifier(Modifier::BOLD)), Span::raw(" scroll  "),
-            Span::styled("l/Esc", Style::default().add_modifier(Modifier::BOLD)), Span::raw(" back  "),
-            Span::styled("q", Style::default().add_modifier(Modifier::BOLD)), Span::raw(" quit"),
+            Span::styled("↑/↓", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" scroll  "),
+            Span::styled("l/Esc", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" back  "),
+            Span::styled("q", Style::default().add_modifier(Modifier::BOLD)),
+            Span::raw(" quit"),
         ]));
         f.render_widget(footer, chunks[2]);
     }
@@ -535,7 +835,7 @@ fn truncate(s: &str, max: usize) -> String {
     } else if max <= 1 {
         "…".to_string()
     } else {
-        let truncated: String = chars[..max-1].iter().collect();
+        let truncated: String = chars[..max - 1].iter().collect();
         format!("{}…", truncated)
     }
 }
@@ -570,6 +870,8 @@ mod render_tests {
             created: 0,
             started_at: None,
             ports: "".to_string(),
+            backend: LogBackend::Docker,
+            sparkrun_target: None,
         });
         app.mode = Mode::Dashboard;
         app
@@ -581,12 +883,24 @@ mod render_tests {
         let backend = TestBackend::new(80, 24);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
-        let content: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        let content: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(content.contains("RUNNING"), "should contain RUNNING");
-        assert!(content.contains("qwen38-flash"), "should contain container name");
+        assert!(
+            content.contains("qwen38-flash"),
+            "should contain container name"
+        );
         assert!(content.contains("55.0%"), "kv cache label");
         // No sparkline block characters should dominate
-        assert!(!content.contains("▇▇▇▇"), "should not contain sparkline artifacts");
+        assert!(
+            !content.contains("▇▇▇▇"),
+            "should not contain sparkline artifacts"
+        );
     }
 
     #[test]
@@ -595,9 +909,78 @@ mod render_tests {
         let backend = TestBackend::new(160, 30);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
-        let content: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
+        let content: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
         assert!(content.contains("Generation"));
         assert!(content.contains("55.0%"));
+    }
+
+    #[test]
+    fn test_sparkrun_log_line_updates_metrics() {
+        let mut app = make_app();
+        app.process_log_line(
+            "(APIServer pid=70) INFO 12-02 08:58:53 [loggers.py:315] Engine 000: Avg prompt throughput: 40.2 tokens/s, Avg generation throughput: 38.9 tokens/s, Running: 3 reqs, Waiting: 2 reqs, GPU KV cache usage: 18.9%, Prefix cache hit rate: 77.3%".to_string(),
+        );
+        assert_eq!(app.state.current.prompt_throughput, 40.2);
+        assert_eq!(app.state.current.generation_throughput, 38.9);
+        assert_eq!(app.state.current.running, 3);
+        assert_eq!(app.state.current.waiting, 2);
+        assert_eq!(app.state.current.gpu_kv_cache, 18.9);
+        assert_eq!(app.state.current.prefix_hit_rate, Some(77.3));
+        assert_eq!(app.state.log_lines.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_sparkrun_log_error_is_not_parsed_as_metrics() {
+        let mut app = make_app();
+        let (tx, rx) = mpsc::channel(4);
+        app.pending_rx = Some(rx);
+        tx.send(LogEvent::Error(
+            "Error: sparkrun logs exited with status 1".to_string(),
+        ))
+        .await
+        .unwrap();
+        app.poll_logs();
+        assert_eq!(app.state.current.running, 4);
+        assert_eq!(app.state.log_lines.len(), 1);
+        assert!(app.state.log_lines[0].contains("[sparkrun]"));
+        assert!(app.status_msg.as_deref().unwrap().contains("[sparkrun]"));
+    }
+
+    #[test]
+    fn test_render_sparkrun_container_selector() {
+        let mut app = make_app();
+        app.containers = vec![ContainerInfo {
+            id: "sparkrun_0123456789abcdef_0123456789ab".to_string(),
+            name: "qwen3.8 [0123456789abcdef_0123456789ab] @ 10.0.0.5".to_string(),
+            image: "eugr/spark-vllm-b12x:latest".to_string(),
+            status: "Up 17 hours".to_string(),
+            state: "running".to_string(),
+            created: 0,
+            started_at: None,
+            ports: String::new(),
+            backend: LogBackend::Sparkrun,
+            sparkrun_target: Some("sparkrun_0123456789abcdef_0123456789ab".to_string()),
+        }];
+        app.mode = Mode::Select;
+        let backend = TestBackend::new(120, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let content: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(content.contains("sparkrun"));
+        assert!(content.contains("qwen3.8"));
+        assert!(content.contains("eugr/spark-vllm-b12x:latest"));
     }
 
     #[test]
@@ -606,7 +989,16 @@ mod render_tests {
         let backend = TestBackend::new(30, 8);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| app.draw(f)).unwrap();
-        let content: String = terminal.backend().buffer().content.iter().map(|c| c.symbol()).collect();
-        assert!(content.contains("too small"), "should show too small message");
+        let content: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            content.contains("too small"),
+            "should show too small message"
+        );
     }
 }

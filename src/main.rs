@@ -1,6 +1,8 @@
 mod app;
 mod docker;
+mod log;
 mod parser;
+mod sparkrun;
 mod state;
 
 use app::{App, Mode};
@@ -26,6 +28,22 @@ struct Cli {
     /// Number of past log lines to fetch on start
     #[arg(long, default_value_t = 100)]
     tail: usize,
+
+    /// Sparkrun host list, passed to `sparkrun status` and `sparkrun logs`
+    #[arg(long, value_name = "HOSTS")]
+    sparkrun_hosts: Option<String>,
+
+    /// Saved Sparkrun cluster name
+    #[arg(long, value_name = "CLUSTER")]
+    sparkrun_cluster: Option<String>,
+
+    /// Read every Sparkrun worker/rank source, not only the head
+    #[arg(long)]
+    sparkrun_all_sources: bool,
+
+    /// Sparkrun executable and optional leading arguments (e.g. "uvx sparkrun")
+    #[arg(long, value_name = "COMMAND")]
+    sparkrun_command: Option<String>,
 }
 
 #[tokio::main]
@@ -34,18 +52,42 @@ async fn main() -> anyhow::Result<()> {
 
     // If directly requested container, verify it exists; else go to selector
     let mut app = App::new(cli.socket.clone(), cli.tail);
+    app.sparkrun.hosts = cli.sparkrun_hosts.clone();
+    app.sparkrun.cluster = cli.sparkrun_cluster.clone();
+    app.sparkrun.all_sources = cli.sparkrun_all_sources;
+    if let Some(command) = &cli.sparkrun_command {
+        app.sparkrun.command = command.split_whitespace().map(str::to_string).collect();
+    }
 
     // Try to fetch containers initially
     app.refresh_containers().await?;
 
     if let Some(target) = cli.container.clone() {
         // Find by id prefix or name
-        let found = app.containers.iter().find(|c| {
-            c.id.starts_with(&target) || c.name == target || c.id == target
-        }).cloned();
+        let found = app
+            .containers
+            .iter()
+            .find(|c| c.id.starts_with(&target) || c.name == target || c.id == target)
+            .cloned();
         if let Some(info) = found {
             app.set_container(info);
             app.fetch_start_time().await;
+        } else if let Some(workload_id) = sparkrun::canonical_target(&target) {
+            // A Sparkrun workload ID can be addressed directly even when the
+            // discovery sweep did not run (no --sparkrun-hosts/--sparkrun-cluster).
+            let info = crate::docker::ContainerInfo {
+                id: workload_id.clone(),
+                name: workload_id.clone(),
+                image: String::new(),
+                status: String::new(),
+                state: "running".to_string(),
+                created: 0,
+                started_at: None,
+                ports: String::new(),
+                backend: crate::docker::LogBackend::Sparkrun,
+                sparkrun_target: Some(workload_id),
+            };
+            app.set_container(info);
         } else {
             eprintln!("container '{}' not found, showing selector", target);
             // keep selector mode, but already have list

@@ -44,6 +44,28 @@ curl -fsSL https://raw.githubusercontent.com/hanana-kick/vllmtop/main/install.sh
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+#### 업데이트
+
+이미 설치된 `vllmtop` 은 최신 릴리즈로 업데이트하려면 설치 스크립트를 다시 실행하세요.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hanana-kick/vllmtop/main/install.sh | bash
+```
+
+사용자 설치 경로(`/usr/local/bin`)를 유지하려면 권한이 필요할 수 있습니다.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hanana-kick/vllmtop/main/install.sh | bash -s -- --system
+# 또는 사용자 경로 사용
+curl -fsSL https://raw.githubusercontent.com/hanana-kick/vllmtop/main/install.sh | bash -s -- --user
+```
+
+업데이트 후 버전 확인:
+
+```bash
+vllmtop --version
+```
+
 #### 릴리즈에서 직접 다운로드
 
 GitHub에서 직접 받고 싶거나 오프라인 환경인 경우: [Releases](https://github.com/hanana-kick/vllmtop/releases) 에서 원하는 파일을 받아 설치하세요.

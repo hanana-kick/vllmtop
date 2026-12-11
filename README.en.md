@@ -44,6 +44,28 @@ If installed to `~/.local/bin`, add it to your PATH if needed:
 export PATH="$HOME/.local/bin:$PATH"
 ```
 
+#### Update
+
+To update an existing `vllmtop` installation to the latest release, run the install script again:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hanana-kick/vllmtop/main/install.sh | bash
+```
+
+Reinstalling to `/usr/local/bin` may require elevated permissions:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hanana-kick/vllmtop/main/install.sh | bash -s -- --system
+# or reinstall to the user-local path
+curl -fsSL https://raw.githubusercontent.com/hanana-kick/vllmtop/main/install.sh | bash -s -- --user
+```
+
+Verify the updated version:
+
+```bash
+vllmtop --version
+```
+
 #### Direct Download from Releases
 
 If you prefer manual download or are offline, get the asset from [Releases](https://github.com/hanana-kick/vllmtop/releases):

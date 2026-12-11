@@ -43,14 +43,16 @@ impl RegexSet {
     fn new() -> Self {
         Self {
             ts_prefix: Regex::new(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z\s+").unwrap(),
-            prompt_tps: Regex::new(r"(?i)avg\s*prompt\s*throughput\s*:\s*([\d.]+)").unwrap(),
-            gen_tps: Regex::new(r"(?i)avg\s*generation\s*throughput\s*:\s*([\d.]+)").unwrap(),
+            prompt_tps: Regex::new(r"(?i)avg\s*prompt\s*(?:throughput|tput)\s*:\s*([\d.]+)")
+                .unwrap(),
+            gen_tps: Regex::new(r"(?i)avg\s*generation\s*(?:throughput|tput)\s*:\s*([\d.]+)")
+                .unwrap(),
             running: Regex::new(r"(?i)running\s*:\s*(\d+)").unwrap(),
             waiting: Regex::new(r"(?i)waiting\s*:\s*(\d+)").unwrap(),
             pending: Regex::new(r"(?i)pending\s*:\s*(\d+)").unwrap(),
             swapped: Regex::new(r"(?i)swapped\s*:\s*(\d+)").unwrap(),
-            gpu_kv: Regex::new(r"(?i)gpu\s*kv\s*cache\s*usage\s*:\s*([\d.]+)\s*%").unwrap(),
-            cpu_kv: Regex::new(r"(?i)cpu\s*kv\s*cache\s*usage\s*:\s*([\d.]+)\s*%").unwrap(),
+            gpu_kv: Regex::new(r"(?i)gpu\s*kv\s*cache\s*(?:usage|used)\s*:\s*([\d.]+)\s*%").unwrap(),
+            cpu_kv: Regex::new(r"(?i)cpu\s*kv\s*cache\s*(?:usage|used)\s*:\s*([\d.]+)\s*%").unwrap(),
             prefix_hit: Regex::new(r"(?i)prefix\s*cache\s*hit\s*rate\s*:\s*([\d.]+)\s*%").unwrap(),
             spec_accept_rate: Regex::new(r"(?i)acceptance\s*rate\s*:\s*([\d.]+)").unwrap(),
             spec_accept_rate_pct: Regex::new(r"(?i)draft\s*acceptance\s*rate\s*:\s*([\d.]+)\s*%?")
@@ -305,6 +307,18 @@ mod tests {
         assert_eq!(upd.waiting, Some(0));
         assert_eq!(upd.gpu_kv_cache, Some(18.9));
         assert_eq!(upd.prefix_hit_rate, Some(77.3));
+    }
+
+    #[test]
+    fn test_rustfrontend_tput_line() {
+        let line = "(RustFrontend pid=359) INFO 12-11 15:46:59 [log_stats.rs:321] Avg prompt tput: 808.4 toks/s, Avg generation tput: 201.9 toks/s, Reqs Running: 10, Waiting: 0, Finished: 4 reqs, GPU KV cache used: 57.1%, Prefix cache hit rate: 97.0%";
+        let upd = VllmLogParser::parse_line(line).unwrap();
+        assert_eq!(upd.prompt_throughput, Some(808.4));
+        assert_eq!(upd.generation_throughput, Some(201.9));
+        assert_eq!(upd.running, Some(10));
+        assert_eq!(upd.waiting, Some(0));
+        assert_eq!(upd.gpu_kv_cache, Some(57.1));
+        assert_eq!(upd.prefix_hit_rate, Some(97.0));
     }
 
     #[test]
